@@ -3,69 +3,66 @@ import fs from 'node:fs';
 // Sum and count every maximal run of ASCII digits in /input/<id>.in,
 // writing the exact total then the count to /output/<id>.out.
 // Each run is below 2^53, so a run's value is exact in a Number.
-// The running sum stays in a Number capped at 4.5e15 (two such values
-// still add exactly below 2^53); larger pieces move into a BigInt.
-const CAP = 4.5e15;
-
-function scanBytes(buf) {
-  let count = 0, lo = 0, hi = 0n, v = 0, inRun = false;
-  const n = buf.length;
-  for (let i = 0; i < n; i++) {
-    const c = buf[i] - 48;
-    if (c >= 0 && c <= 9) {
-      v = v * 10 + c;
-      inRun = true;
-    } else if (inRun) {
-      inRun = false;
-      count++;
-      if (v > CAP) hi += BigInt(v);
-      else {
-        lo += v;
-        if (lo > CAP) { hi += BigInt(lo); lo = 0; }
-      }
-      v = 0;
-    }
-  }
-  if (inRun) {
-    count++;
-    if (v > CAP) hi += BigInt(v);
-    else lo += v;
-  }
-  return (hi + BigInt(lo)).toString() + '\n' + count + '\n';
-}
-
-function scanSparse(buf) {
-  // latin1 keeps bytes 0-255 as code points 0-255, so [0-9] matches
-  // exactly the ten digit bytes and nothing else.
-  const s = buf.toString('latin1');
-  let count = 0, lo = 0, hi = 0n;
-  for (const m of s.matchAll(/[0-9]+/g)) {
-    count++;
-    const v = +m[0];
-    if (v > CAP) hi += BigInt(v);
-    else {
-      lo += v;
-      if (lo > CAP) { hi += BigInt(lo); lo = 0; }
-    }
-  }
-  return (hi + BigInt(lo)).toString() + '\n' + count + '\n';
-}
-
+//
+// Scanner: two tight inner loops over the raw bytes (skip non-digits,
+// then parse a run), with an unsigned digit test. A run that starts
+// with zeros skips them four bytes at a time (a whole word of '0000'),
+// so million-digit zero runs cost a word compare per four bytes; the
+// value of such a run is whatever digits follow the zeros.
+//
+// Accumulator: runs add into `lo`, a Number kept at or below 2^53 so
+// every addition is exact. When the next run would pass 2^53, `lo`
+// folds into the pair (hi, err) with Knuth's two-sum, which captures
+// the rounding error exactly in `err`; err itself is renormalized the
+// same way if it ever grows past 4.5e15. BigInt appears only once, at
+// the end, so totals past 2^53 stay exact without paying a BigInt
+// conversion per large run.
 function solve(buf) {
-  // Regex wins on sparse text, the byte loop wins on dense digits.
-  // Sample three windows so one unrepresentative stretch cannot
-  // pick the catastrophic path for the whole file.
+  let count = 0, lo = 0, hi = 0, err = 0;
   const n = buf.length;
-  if (n < 65536) return scanBytes(buf);
-  let digits = 0, sampled = 0;
-  for (const start of [0, (n >> 1) - 2048, n - 4096]) {
-    for (let i = start; i < start + 4096; i++) {
-      const c = buf[i] - 48;
-      if (c >= 0 && c <= 9) digits++;
+  let i = 0;
+  const off = buf.byteOffset, wbase = off % 4;
+  const words = new Uint32Array(buf.buffer, off - wbase, Math.floor((wbase + n) / 4));
+  while (i < n) {
+    let c = buf[i] - 48;
+    while ((c >>> 0) > 9) {
+      if (++i >= n) return finish(hi, err, lo, count);
+      c = buf[i] - 48;
     }
-    sampled += 4096;
+    if (c === 0) {
+      while (i + 4 <= n && ((i + wbase) & 3) === 0 && words[(i + wbase) >> 2] === 0x30303030) i += 4;
+      while (i < n && buf[i] === 48) i++;
+      if (i >= n) { count++; break; }
+      c = buf[i] - 48;
+      if ((c >>> 0) > 9) { count++; continue; }
+    }
+    let v = c;
+    while (++i < n) {
+      c = buf[i] - 48;
+      if ((c >>> 0) > 9) break;
+      v = v * 10 + c;
+    }
+    count++;
+    if (lo > 9007199254740992 - v) {
+      const s = hi + lo, bb = s - hi;
+      err += (hi - (s - bb)) + (lo - bb);
+      hi = s;
+      lo = v;
+      if (err > 4.5e15 || err < -4.5e15) {
+        const s2 = hi + err, bb2 = s2 - hi;
+        err = (hi - (s2 - bb2)) + (err - bb2);
+        hi = s2;
+      }
+    } else {
+      lo += v;
+    }
   }
-  return digits / sampled < 0.08 ? scanSparse(buf) : scanBytes(buf);
+  return finish(hi, err, lo, count);
+}
+
+function finish(hi, err, lo, count) {
+  // hi, err and lo are integer-valued doubles, so BigInt() is exact.
+  return (BigInt(hi) + BigInt(err) + BigInt(lo)).toString() + '\n' + count + '\n';
 }
 
 const name = fs.readdirSync('/input')[0];
